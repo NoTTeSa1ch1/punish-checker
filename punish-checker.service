@@ -1,0 +1,14 @@
+[Unit]
+Description=Punishment checker (Telegram)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/punish-checker
+ExecStart=/home/ubuntu/punish-checker/venv/bin/python watcher.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
