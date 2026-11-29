@@ -37,7 +37,8 @@ async def run():
         state["pending"] = w.PENDING
         STATE.write_text(json.dumps(state))
         await w.client.disconnect()
-    print(f"Проверено сообщений: {checked}")
+    print(f"Проверено сообщений: {checked}; некорректных: {w.STATS['incorrect']}; "
+          f"снятий: {w.STATS['undo']}; сопоставлено: {w.STATS['matched']}; ждут снятия: {len(w.PENDING)}")
 
 
 if __name__ == "__main__":

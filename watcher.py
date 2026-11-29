@@ -54,6 +54,8 @@ IGNORED_MODERATORS = [x.lower() for x in csv("IGNORED_MODERATORS", "Console,BbIJ
 UNDO_WINDOW = int(float(os.environ.get("UNDO_WINDOW_MIN", "60") or 60) * 60)
 # ник (в нижнем регистре) -> данные некорректного наказания, ждущего снятия
 PENDING: dict = {}
+# счётчики для лога (без ников, лог в публичном репозитории виден всем)
+STATS = {"incorrect": 0, "undo": 0, "matched": 0}
 REPORT_CORRECT = os.environ.get("REPORT_CORRECT", "false").lower() in ("1", "true", "yes")
 
 # В GitHub Actions сессия приходит строкой (TG_SESSION), локально - файлом session.session
@@ -120,9 +122,11 @@ async def handle_text(text: str, ts=None):
         del PENDING[k]  # окно истекло
 
     if p.kind == "undo":  # разбан/размут: исключения модераторов тут не действуют
+        STATS["undo"] += 1
         pend = PENDING.get(p.player.lower())
         if pend and p.undo_of in ("", pend["kind"]):
             del PENDING[p.player.lower()]
+            STATS["matched"] += 1
             await send(undo_text(p, pend, ts))
         return
 
@@ -132,6 +136,7 @@ async def handle_text(text: str, ts=None):
     if r.skipped:
         return
     if r.incorrect:
+        STATS["incorrect"] += 1
         PENDING[p.player.lower()] = {"ts": ts, "kind": p.kind, "title": p.title, "duration": p.duration,
                                      "reason": p.reason, "moderator": p.moderator}
         await send(verdict(p, r.problems))
