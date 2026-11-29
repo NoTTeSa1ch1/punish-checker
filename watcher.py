@@ -13,6 +13,7 @@ import html
 import json
 import os
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -25,7 +26,7 @@ from rules import check
 
 def load_env():
     p = Path(__file__).with_name(".env")
-    if p.is_file():
+    if p.exists():
         for line in p.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
@@ -49,6 +50,10 @@ REPORT_CHAT = os.environ.get("REPORT_CHAT_ID", "")
 WATCH = [chat_ref(x) for x in csv("WATCH_CHATS")]
 IGNORED_REASONS = csv("IGNORED_REASONS", "test,тест")
 IGNORED_MODERATORS = [x.lower() for x in csv("IGNORED_MODERATORS", "Console,BbIJABNPOBATEJb,Ampermetorka,xan1keo,FYNYX,n3rty_,slavabeta")]
+# Сколько минут после некорректного наказания следить за разбаном/размутом
+UNDO_WINDOW = int(float(os.environ.get("UNDO_WINDOW_MIN", "60") or 60) * 60)
+# ник (в нижнем регистре) -> данные некорректного наказания, ждущего снятия
+PENDING: dict = {}
 REPORT_CORRECT = os.environ.get("REPORT_CORRECT", "false").lower() in ("1", "true", "yes")
 
 # В GitHub Actions сессия приходит строкой (TG_SESSION), локально - файлом session.session
@@ -88,14 +93,47 @@ def verdict(p, problems):
     return "\n".join(out)
 
 
-async def handle_text(text: str):
+def undo_text(p, pend, ts):
+    minutes = max(0, round((ts - pend["ts"]) / 60))
+    was = html.escape(pend["title"])
+    if pend["duration"]:
+        was += ", срок " + html.escape(pend["duration"])
+    if pend["reason"]:
+        was += ", причина «" + html.escape(pend["reason"]) + "»"
+    who = f", снял: <code>{html.escape(p.moderator)}</code>" if p.moderator else ""
+    why = f"\nПричина снятия: {html.escape(p.reason)}" if p.reason else ""
+    return "\n".join([
+        "🔄 <b>Некорректное наказание снято</b>",
+        f"Игрок: <code>{html.escape(p.player)}</code>",
+        f"Было: {was} (выдал <code>{html.escape(pend['moderator'])}</code>)",
+        f"{html.escape(p.title)} через {minutes} мин{who}.{why}",
+        "Смотреть не нужно.",
+    ])
+
+
+async def handle_text(text: str, ts=None):
+    ts = ts or time.time()
     p = parse(text or "")
-    if p is None or p.moderator.lower() in IGNORED_MODERATORS:
+    if p is None:
+        return
+    for k in [k for k, v in PENDING.items() if ts - v["ts"] > UNDO_WINDOW]:
+        del PENDING[k]  # окно истекло
+
+    if p.kind == "undo":  # разбан/размут: исключения модераторов тут не действуют
+        pend = PENDING.get(p.player.lower())
+        if pend and p.undo_of in ("", pend["kind"]):
+            del PENDING[p.player.lower()]
+            await send(undo_text(p, pend, ts))
+        return
+
+    if p.moderator.lower() in IGNORED_MODERATORS:
         return
     r = check(p.kind, p.duration, p.reason, IGNORED_REASONS)
     if r.skipped:
         return
     if r.incorrect:
+        PENDING[p.player.lower()] = {"ts": ts, "kind": p.kind, "title": p.title, "duration": p.duration,
+                                     "reason": p.reason, "moderator": p.moderator}
         await send(verdict(p, r.problems))
     elif REPORT_CORRECT:
         await send(verdict(p, []))
@@ -103,7 +141,7 @@ async def handle_text(text: str):
 
 @client.on(events.NewMessage(chats=WATCH or None))
 async def on_message(event):
-    await handle_text(event.raw_text)
+    await handle_text(event.raw_text, event.message.date.timestamp())
 
 
 async def list_chats():

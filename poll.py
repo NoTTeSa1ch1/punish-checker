@@ -15,6 +15,7 @@ STATE = Path(os.environ.get("STATE_FILE", "state.json"))
 
 async def run():
     state = json.loads(STATE.read_text()) if STATE.exists() else {}
+    w.PENDING.update(state.get("pending", {}))
     await w.client.connect()
     if not await w.client.is_user_authorized():
         sys.exit("TG_SESSION недействительна: создайте её заново (python make_session.py)")
@@ -29,10 +30,11 @@ async def run():
                 continue
             msgs = [m async for m in w.client.iter_messages(chat, min_id=state[key], reverse=True, limit=300)]
             for m in msgs:
-                await w.handle_text(m.raw_text)
+                await w.handle_text(m.raw_text, m.date.timestamp())
                 state[key] = max(state[key], m.id)
                 checked += 1
     finally:
+        state["pending"] = w.PENDING
         STATE.write_text(json.dumps(state))
         await w.client.disconnect()
     print(f"Проверено сообщений: {checked}")

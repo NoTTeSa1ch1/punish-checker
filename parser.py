@@ -25,11 +25,12 @@ class Punishment:
     moderator: str
     duration: str
     reason: str
+    undo_of: str = ""  # для снятий: ban | mute | "" (не удалось определить)
 
 
 def _classify(title: str) -> str:
     t = title.lower()
-    if "разблок" in t or "размут" in t or "снят" in t:
+    if any(x in t for x in ("разблок", "размут", "разбан", "снят", "unban", "unmute", "pardon", "амнист", "помилов")):
         return "undo"
     if "кик" in t:
         return "kick"
@@ -60,7 +61,12 @@ def parse(text: str):
         elif last:  # продолжение длинной причины на следующей строке
             fields[last] += " " + line
 
-    if "player" not in fields or "moderator" not in fields:
+    kind = _classify(title)
+    if "player" not in fields or ("moderator" not in fields and kind != "undo"):
         return None
-    return Punishment(_classify(title), title, fields["player"], fields["moderator"],
-                      fields.get("duration", ""), fields.get("reason", ""))
+    undo_of = ""
+    if kind == "undo":
+        t = title.lower()
+        undo_of = MUTE if ("мут" in t or "чат" in t) else BAN if ("блок" in t or "бан" in t or "pardon" in t) else ""
+    return Punishment(kind, title, fields["player"], fields.get("moderator", ""),
+                      fields.get("duration", ""), fields.get("reason", ""), undo_of)
