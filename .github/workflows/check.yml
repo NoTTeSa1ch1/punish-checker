@@ -1,7 +1,7 @@
 name: check-punishments
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "*/10 * * * *"   # каждые 10 минут (GitHub может опаздывать); можно */5
   workflow_dispatch:
 concurrency:
   group: check
@@ -15,11 +15,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
       - run: pip install -r requirements.txt
-      - uses: actions/cache@v4
+      # Позиция берётся из самого свежего сохранения. run_attempt в ключе нужен, чтобы при «Re-run» сохранение не конфликтовало.
+      - uses: actions/cache/restore@v4
         with:
           path: state.json
-          key: state-${{ github.run_id }}
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: state-
       - run: python poll.py
         env:
@@ -29,3 +31,9 @@ jobs:
           WATCH_CHATS: ${{ secrets.WATCH_CHATS }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           REPORT_CHAT_ID: ${{ secrets.REPORT_CHAT_ID }}
+      - uses: actions/cache/save@v4
+        if: always()   # позиция сохраняется, даже если запуск упал
+        with:
+          path: state.json
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
+
