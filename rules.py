@@ -94,7 +94,7 @@ def _type_name(kind):
     return "БАН" if kind == BAN else "МУТ"
 
 
-def check(kind, duration, reason, ignored_reasons=()):
+def check(kind, duration, reason, ignored_reasons=(), ignored_phrases=()):
     """kind: 'ban' | 'mute'. Остальные типы пропускаются."""
     if kind not in (BAN, MUTE):
         return Result(True, [])
@@ -106,6 +106,10 @@ def check(kind, duration, reason, ignored_reasons=()):
         first = _first_word(reason_l)
         for ig in ignored_reasons:
             if ig and first == ig.strip().lower():
+                return Result(True, [])
+        norm = " ".join(reason_raw.lower().split())
+        for ph in ignored_phrases:  # фраза в любом месте причины, например «2.6 by Amper»
+            if ph and ph.strip().lower() in norm:
                 return Result(True, [])
 
     problems = []
