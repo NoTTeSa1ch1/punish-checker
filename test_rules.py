@@ -1,7 +1,7 @@
 from parser import parse
 from rules import check
 
-def run(text, ignored=("test", "тест")):
+def run(text, ignored=("test", "by ampermetorka", "by amper", "тест")):
     p = parse(text)
     if p is None:
         return "NOT-PUNISHMENT"
