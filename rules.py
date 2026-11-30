@@ -79,10 +79,61 @@ def combo(a, b, kind, raw):
     COMBOS.append(Entry((a, b), kind, raw, _parse_all(raw)))
 
 
-def _clean_id(token):
+_LETTER = re.compile(r"[^\W\d_]")
+
+
+def _groups(token):
+    """Группы цифр в токене без букв: '2,6' -> ['2','6'], '(2..6)' -> ['2','6'], '-' -> [].
+    Для токена с буквами возвращает None."""
     t = _PREFIX.sub("", token, count=1)
-    t = re.sub(r"^[(\[]+|[.:;!)\]]+$", "", t)
-    return t if _ID.match(t) else None
+    if _LETTER.search(t):
+        return None
+    return re.findall(r"\d+", t)
+
+
+def _extract_ids(words):
+    """Номера пунктов в начале причины. Любые знаки и пробелы между цифрами считаются точкой:
+    2.6, 2,6, 2..6, 2:6, 2 6, 2. 6, (2.6), п.2,6 - всё это пункт 2.6. Важны только цифры."""
+    ids = []
+    cur = []  # цифровые группы номера, который сейчас собираем
+
+    def flush():
+        """Завершает текущий номер. False, если номер некорректный и разбор надо остановить."""
+        nonlocal cur
+        if not cur:
+            return True
+        ok = 2 <= len(cur) <= 3 and all(len(g) <= 2 for g in cur)
+        if ok:
+            pid = ".".join(str(int(g)) for g in cur)
+            if pid not in ids:
+                ids.append(pid)
+        cur = []
+        return ok
+
+    for i, w in enumerate(words):
+        if not ids and not cur and _PREFIX_WORD.match(w):
+            continue
+        g = _groups(w)
+        if g is not None:
+            if not g:  # только знаки (например "-" или "."): пропускаем
+                continue
+            if cur and len(cur) < 2:  # «2» и «6» по отдельности: продолжаем один номер
+                cur += g
+            else:
+                if not flush():
+                    return ids
+                cur = list(g)
+            continue
+        if not flush():
+            return ids
+        if not ids:
+            return ids
+        nxt = _groups(words[i + 1]) if i + 1 < len(words) else None
+        if w in ("и", "and") and nxt:  # «2.7 и 3.2»
+            continue
+        return ids
+    flush()
+    return ids
 
 
 def _first_word(s):
@@ -118,21 +169,7 @@ def check(kind, duration, reason, ignored_reasons=(), ignored_phrases=()):
     if not reason_raw:
         problems.append("БЕЗ ПРИЧИНЫ")
     else:
-        words = reason_l.split()
-        for i, w in enumerate(words):
-            if not ids and _PREFIX_WORD.match(w):
-                continue
-            pid = _clean_id(w)
-            if pid is not None:
-                if pid not in ids:
-                    ids.append(pid)
-                continue
-            if not ids:
-                break
-            glue = w in ("и", "and")
-            if glue and i + 1 < len(words) and _clean_id(words[i + 1]) is not None:
-                continue
-            break
+        ids.extend(_extract_ids(reason_l.split()))
         if not ids:
             problems.append(f"НЕСУЩЕСТВУЮЩАЯ ПРИЧИНА: ОЖИДАЕТСЯ НОМЕР ПУНКТА (НАПРИМЕР 2.1), ВЫДАНО «{reason_raw}»")
         else:
