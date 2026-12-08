@@ -339,23 +339,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-ATE)
-    print(f"Проверено сообщений за время простоя: {n}; некорректных: {STATS['incorrect']}")
-    print("Слежу за чатами:", WATCH, "(Ctrl+C - выход)")
-    asyncio.create_task(periodic())
-    await client.run_until_disconnected()
-
-
-def main():
-    if not API_ID or not API_HASH:
-        sys.exit("Заполните API_ID и API_HASH в .env (получить на https://my.telegram.org)")
-    if "--list" not in sys.argv and not WATCH:
-        sys.exit("Укажите WATCH_CHATS в .env. Список id: python watcher.py --list")
-    try:
-        asyncio.run(amain())
-    except KeyboardInterrupt:
-        print("Остановлено")
-
-
-if __name__ == "__main__":
-    main()
