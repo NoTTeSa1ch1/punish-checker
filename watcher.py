@@ -63,6 +63,12 @@ UNDO_WINDOW = int(float(os.environ.get("UNDO_WINDOW_MIN", "60") or 60) * 60)
 PENDING: dict = {}
 # счётчики для лога (без ников, лог в публичном репозитории виден всем)
 STATS = {"incorrect": 0, "undo": 0, "matched": 0}
+# Часовой пояс для даты и времени в сообщениях (например Europe/Moscow, Europe/Kyiv, Asia/Almaty)
+try:
+    from zoneinfo import ZoneInfo
+    TZ = ZoneInfo(os.environ.get("TIMEZONE") or "Europe/Moscow")
+except Exception:  # noqa: BLE001  (на Windows нужен пакет tzdata; запасной вариант - UTC+3)
+    TZ = timezone(timedelta(hours=3))
 # Файл с запомненной позицией: id последнего проверенного сообщения каждого чата и ожидающие снятия
 STATE_FILE = Path(os.environ.get("STATE_FILE") or Path(__file__).with_name("state.json"))
 # При самом первом запуске: 0 = проверять только новое, N = сначала проверить сообщения за последние N часов
@@ -76,49 +82,93 @@ client = TelegramClient(StringSession(TG_SESSION) if TG_SESSION else str(Path(__
                         API_ID, API_HASH)
 
 
-def _bot_send(text: str):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    data = json.dumps({"chat_id": chat_ref(REPORT_CHAT), "text": text, "parse_mode": "HTML",
-                       "disable_web_page_preview": True}).encode()
-    req = urllib.request.Request(url, data, {"Content-Type": "application/json"})
+def _bot_api(method: str, payload: dict) -> dict:
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    req = urllib.request.Request(url, json.dumps(payload).encode(), {"Content-Type": "application/json"})
     for attempt in range(4):
         try:
             with urllib.request.urlopen(req, timeout=15) as r:
-                r.read()
-            return
+                return json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "ignore")
             if e.code == 429 and attempt < 3:  # слишком часто - ждём, сколько просит Telegram
                 try:
-                    wait = int(json.loads(e.read().decode()).get("parameters", {}).get("retry_after", 5))
+                    wait = int(json.loads(body).get("parameters", {}).get("retry_after", 5))
                 except Exception:  # noqa: BLE001
                     wait = 5
                 time.sleep(min(wait + 1, 60))
                 continue
-            raise
+            raise RuntimeError(f"Bot API {e.code}: {body[:200]}") from None
+    raise RuntimeError("Bot API: слишком много повторов")
 
 
-async def send(text: str):
+def _via_bot() -> bool:
+    return bool(BOT_TOKEN and REPORT_CHAT)
+
+
+async def send(text: str, reply_to=None):
+    """Отправляет сообщение. Возвращает ссылку {"via": "bot"|"me", "id": N} для последующей правки."""
+    ref = None
     try:
-        if BOT_TOKEN and REPORT_CHAT:
-            await asyncio.to_thread(_bot_send, text)
+        if _via_bot():
+            payload = {"chat_id": chat_ref(REPORT_CHAT), "text": text, "parse_mode": "HTML",
+                       "disable_web_page_preview": True}
+            if reply_to and reply_to.get("via") == "bot":
+                payload["reply_to_message_id"] = reply_to["id"]
+                payload["allow_sending_without_reply"] = True
+            res = await asyncio.to_thread(_bot_api, "sendMessage", payload)
+            ref = {"via": "bot", "id": res["result"]["message_id"]}
         else:
-            await client.send_message("me", text, parse_mode="html")
+            rt = reply_to["id"] if reply_to and reply_to.get("via") == "me" else None
+            m = await client.send_message("me", text, parse_mode="html", reply_to=rt)
+            ref = {"via": "me", "id": m.id}
     except Exception as e:  # noqa: BLE001
         print("Не удалось отправить вердикт:", e)
     if SEND_DELAY:
         await asyncio.sleep(SEND_DELAY)
+    return ref
 
 
-def verdict(p, problems):
-    head = "🚨 <b>НЕКОРРЕКТНОЕ НАКАЗАНИЕ</b>" if problems else "✅ <b>Наказание корректно</b>"
-    out = [head,
-           f"Игрок: <code>{html.escape(p.player)}</code>",
-           f"Модератор: <code>{html.escape(p.moderator)}</code>",
-           f"Выдано: {html.escape(p.title)}"
-           + (f", срок {html.escape(p.duration)}" if p.duration else "")
-           + (f", причина «{html.escape(p.reason)}»" if p.reason else "")]
-    out += ["• " + html.escape(x) for x in problems]
-    return "\n".join(out)
+async def edit(ref, text: str):
+    """Правит ранее отправленное сообщение (если оно ушло тем же способом, каким мы шлём сейчас)."""
+    try:
+        if ref["via"] == "bot" and _via_bot():
+            await asyncio.to_thread(_bot_api, "editMessageText", {
+                "chat_id": chat_ref(REPORT_CHAT), "message_id": ref["id"], "text": text,
+                "parse_mode": "HTML", "disable_web_page_preview": True})
+        elif ref["via"] == "me" and not _via_bot():
+            await client.edit_message("me", ref["id"], text, parse_mode="html")
+    except Exception as e:  # noqa: BLE001
+        print("Не удалось обновить сообщение:", e)
+
+
+def _code(x) -> str:
+    return f"<code>{html.escape(str(x))}</code>"  # моноширинный текст: нажатие копирует ник
+
+
+def render_verdict(d: dict, undo=None) -> str:
+    """Сообщение о наказании. undo = {"moderator", "reason", "minutes"}, если наказание уже снято."""
+    dt = datetime.fromtimestamp(d["ts"], TZ)
+    errors = d.get("errors") or []
+    head = "🚨 Некорректное наказание от " if errors else "✅ Корректное наказание от "
+    lines = [head + _code(d["moderator"]),
+             f"♦️ Игрок: {_code(d['player'])}",
+             f"🛡️ Модератор: {_code(d['moderator'])}",
+             f"📄 Причина: {html.escape(d.get('reason') or 'не указана')}",
+             f"⏳ Срок: {html.escape(d.get('duration') or 'не указан')}",
+             f"⏰ Дата: {dt:%d.%m.%Y}",
+             f"✍️ Время: {dt:%H:%M}"]
+    for label, text in errors:
+        lines.append(f"🛑 {html.escape(label)}: {html.escape(text)}")
+    if errors:
+        word = "Размут" if d.get("kind") == "mute" else "Разбан"
+        if undo:
+            who = f", снял {_code(undo['moderator'])}" if undo.get("moderator") else ""
+            why = f", причина «{html.escape(undo['reason'])}»" if undo.get("reason") else ""
+            lines.append(f"✅ {word} в течении часа: да, через {undo['minutes']} мин{who}{why}")
+        else:
+            lines.append(f"❌ {word} в течении часа: отсутствует")
+    return "\n".join(lines)
 
 
 def undo_text(p, pend, ts):
@@ -153,7 +203,11 @@ async def handle_text(text: str, ts=None):
         if pend and p.undo_of in ("", pend["kind"]):
             del PENDING[p.player.lower()]
             STATS["matched"] += 1
-            await send(undo_text(p, pend, ts))
+            undo = {"moderator": p.moderator, "reason": p.reason,
+                    "minutes": max(0, round((ts - pend["ts"]) / 60))}
+            if pend.get("msg") and pend.get("errors"):  # обновляем исходное сообщение: «Размут: да»
+                await edit(pend["msg"], render_verdict(pend, undo))
+            await send(undo_text(p, pend, ts), reply_to=pend.get("msg"))
         return
 
     if p.moderator.lower() in IGNORED_MODERATORS:
@@ -163,11 +217,13 @@ async def handle_text(text: str, ts=None):
         return
     if r.incorrect:
         STATS["incorrect"] += 1
-        PENDING[p.player.lower()] = {"ts": ts, "kind": p.kind, "title": p.title, "duration": p.duration,
-                                     "reason": p.reason, "moderator": p.moderator}
-        await send(verdict(p, r.problems))
+        d = {"ts": ts, "kind": p.kind, "title": p.title, "player": p.player, "moderator": p.moderator,
+             "duration": p.duration, "reason": p.reason, "errors": [list(e) for e in r.problems]}
+        d["msg"] = await send(render_verdict(d))
+        PENDING[p.player.lower()] = d
     elif REPORT_CORRECT:
-        await send(verdict(p, []))
+        await send(render_verdict({"ts": ts, "kind": p.kind, "player": p.player, "moderator": p.moderator,
+                                   "duration": p.duration, "reason": p.reason, "errors": []}))
 
 
 # ------------------------------------------------------------------ состояние и «догон»
@@ -264,6 +320,26 @@ async def amain():
     await client.get_dialogs()  # чтобы Telegram-библиотека знала чаты по id
     STATE = load_state()
     n = await catch_up_locked(STATE)
+    print(f"Проверено сообщений за время простоя: {n}; некорректных: {STATS['incorrect']}")
+    print("Слежу за чатами:", WATCH, "(Ctrl+C - выход)")
+    asyncio.create_task(periodic())
+    await client.run_until_disconnected()
+
+
+def main():
+    if not API_ID or not API_HASH:
+        sys.exit("Заполните API_ID и API_HASH в .env (получить на https://my.telegram.org)")
+    if "--list" not in sys.argv and not WATCH:
+        sys.exit("Укажите WATCH_CHATS в .env. Список id: python watcher.py --list")
+    try:
+        asyncio.run(amain())
+    except KeyboardInterrupt:
+        print("Остановлено")
+
+
+if __name__ == "__main__":
+    main()
+ATE)
     print(f"Проверено сообщений за время простоя: {n}; некорректных: {STATS['incorrect']}")
     print("Слежу за чатами:", WATCH, "(Ctrl+C - выход)")
     asyncio.create_task(periodic())
