@@ -141,8 +141,23 @@ def _first_word(s):
     return re.sub(r"^[(\[]+|[.:;!?)\]]+$", "", parts[0]) if parts else ""
 
 
-def _type_name(kind):
-    return "БАН" if kind == BAN else "МУТ"
+ERR_REASON = "Ошибка в причине"
+ERR_DURATION = "Ошибка в сроке"
+ERR_TYPE = "Ошибка в типе наказания"
+
+
+def _type_name(kind, case="nom"):
+    if case == "gen":
+        return "бана" if kind == BAN else "мута"
+    return "бан" if kind == BAN else "мут"
+
+
+def fmt_seconds(s):
+    """Секунды -> '3 д', '2 ч', '30 мин'."""
+    for size, name in ((86400, "д"), (3600, "ч"), (60, "мин")):
+        if s % size == 0:
+            return f"{s // size} {name}"
+    return f"{s} с"
 
 
 def check(kind, duration, reason, ignored_reasons=(), ignored_phrases=()):
@@ -163,50 +178,46 @@ def check(kind, duration, reason, ignored_reasons=(), ignored_phrases=()):
             if ph and ph.strip().lower() in norm:
                 return Result(True, [])
 
-    problems = []
+    problems = []  # пары (заголовок, текст), например ("Ошибка в сроке", "1 ч вместо 2 ч")
     ids = []  # порядок важен, дубликаты не нужны
 
     if not reason_raw:
-        problems.append("БЕЗ ПРИЧИНЫ")
+        problems.append((ERR_REASON, "причина не указана"))
     else:
         ids.extend(_extract_ids(reason_l.split()))
         if not ids:
-            problems.append(f"НЕСУЩЕСТВУЮЩАЯ ПРИЧИНА: ОЖИДАЕТСЯ НОМЕР ПУНКТА (НАПРИМЕР 2.1), ВЫДАНО «{reason_raw}»")
-        else:
-            unknown = [i for i in ids if i not in RULES]
-            if unknown:
-                problems.append("НЕСУЩЕСТВУЮЩИЙ ПУНКТ: " + ",".join(unknown))
+            problems.append((ERR_REASON, "нет номера пункта"))
+        elif any(i not in RULES for i in ids):
+            problems.append((ERR_REASON, "несуществующая причина"))
 
     seconds = None
     dur = (duration or "").strip()
     if not dur:
-        problems.append("СРОК НЕ УКАЗАН (ПЕРМАНЕНТНОЕ НАКАЗАНИЕ)")
+        problems.append((ERR_DURATION, "не указан (перманентное наказание)"))
     else:
         seconds = parse_duration(dur)
         if seconds is None:
-            problems.append(f"ПЕРМАНЕНТНЫЙ ИЛИ НЕРАСПОЗНАННЫЙ СРОК: {dur}")
+            problems.append((ERR_DURATION, f"«{dur}» не распознан или перманентный"))
 
     if ids and all(i in RULES for i in ids) and seconds is not None:
+        e = None
         if len(ids) == 1:
-            applicable = [RULES[ids[0]]]
+            e = RULES[ids[0]]
         else:
-            applicable = [c for c in COMBOS if len(ids) == len(c.ids) and set(ids) == set(c.ids)]
-            if not applicable:
-                problems.append("НЕДОПУСТИМОЕ СОЧЕТАНИЕ ПУНКТОВ: " + " +".join(ids)
-                                + " (ПЛЮС ТОЛЬКО С 2.7, 2.7.1, 2.7.2)")
-        ok = not applicable
-        for e in applicable:
-            if e.kind == kind and seconds in e.seconds:
-                ok = True
-                break
-        if not ok:
-            allowed = []
-            for e in applicable:
-                label = ("ПУНКТЫ " + " +".join(e.ids)) if len(e.ids) > 1 else "ПУНКТ " + e.ids[0]
-                allowed.append(f"{label}: {_type_name(e.kind)} {e.raw.replace('/', ' / ')}")
-            problems.append(f"ВЫДАНО: {_type_name(kind)} {dur}. ДОПУСТИМО — " + "; ".join(allowed))
+            combos = [c for c in COMBOS if len(ids) == len(c.ids) and set(ids) == set(c.ids)]
+            if combos:
+                e = combos[0]
+            else:
+                problems.append((ERR_REASON, "недопустимое сочетание пунктов: " + " + ".join(ids)
+                                 + " (плюс только с 2.7, 2.7.1, 2.7.2)"))
+        if e is not None:
+            if e.kind != kind:
+                problems.append((ERR_TYPE, f"{_type_name(kind)} вместо {_type_name(e.kind, 'gen')}"))
+            if seconds not in e.seconds:
+                allowed = " или ".join(fmt_seconds(s) for s in sorted(e.seconds))
+                problems.append((ERR_DURATION, f"{fmt_seconds(seconds)} вместо {allowed}"))
 
-    return Result(False, [p.upper() for p in problems])
+    return Result(False, problems)
 
 
 # ---------------------------------------------------------------- ТАБЛИЦА ПРАВИЛ
@@ -257,3 +268,4 @@ rule("4.5", BAN, "20d/30d")
 combo("2.7", "3.2", BAN, "14d/15d")
 combo("2.7.1", "3.2", BAN, "14d/20d")
 combo("2.7.2", "3.2", BAN, "14d/30d")
+
