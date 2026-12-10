@@ -228,18 +228,19 @@ def check(kind, duration, reason, ignored_reasons=(), ignored_phrases=(), allowe
         else:
             if any(i not in RULES for i in ids):
                 problems.append((ERR_REASON, "несуществующая причина"))
-            # После номера слова не проверяются, а лишние числа - ошибка. «by ник» и всё после него пропускается.
+            # Лишнее число сразу после номера («2.6 6») - ошибка, но только если за ним больше ничего нет.
+            # Если дальше идёт слово (или «by ник»), причина считается корректной.
             tails = [t.strip().lower() for t in allowed_tails]
             extra = []
+            followed = False
             for tok in rest:
-                if tok.strip(".,:;!?()[]") in tails:
-                    break
                 g = _groups(tok)
-                if g is None:  # пошло слово: дальше (хоть с числами, «x-ray 26.3») ничего не проверяем
+                if g is None or tok.strip(".,:;!?()[]") in tails:  # слово или «by»: после числа что-то идёт
+                    followed = True
                     break
-                if g:  # число сразу после номера пункта («2.6 6») - лишнее
+                if g:
                     extra.append(tok)
-            if extra:
+            if extra and not followed:
                 problems.append((ERR_REASON, "лишнее число в причине: «" + " ".join(extra) + "»"))
 
     seconds = None
@@ -320,4 +321,4 @@ rule("4.5", BAN, "20d/30d")
 combo("2.7", "3.2", BAN, "14d/15d")
 combo("2.7.1", "3.2", BAN, "14d/20d")
 combo("2.7.2", "3.2", BAN, "14d/30d")
-        
+            
