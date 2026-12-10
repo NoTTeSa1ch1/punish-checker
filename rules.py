@@ -92,13 +92,26 @@ def _groups(token):
 
 
 def _extract_ids(words):
-    """Номера пунктов в начале причины. Любые знаки и пробелы между цифрами считаются точкой:
-    2.6, 2,6, 2..6, 2:6, 2 6, 2. 6, (2.6), п.2,6 - всё это пункт 2.6. Важны только цифры."""
+    """Номера пунктов в начале причины и «хвост» - всё, что после них.
+    Любые знаки и пробелы между цифрами считаются точкой: 2.6, 2,6, 2..6, 2:6, 2 6, 2,2,5, 2..2..5, (2.6), п.2,6.
+    Возвращает (ids, rest): rest - слова, которые не удалось разобрать как номер."""
+    # «2.7,3.2» (4 группы без пробелов) - это два номера через запятую
+    exp = []
+    for w in words:
+        g = _groups(w)
+        if g is not None and len(g) > 3 and re.search(r"[,;]", w):
+            exp.extend(p for p in re.split(r"[,;]+", w) if p)
+        else:
+            exp.append(w)
+    words = exp
+
     ids = []
-    cur = []  # цифровые группы номера, который сейчас собираем
+    cur = []        # цифровые группы номера, который сейчас собираем
+    start = 0       # индекс слова, с которого начался текущий номер
+    lone = False    # номер собран только из одиночных чисел через пробел («2 2 5»)
 
     def flush():
-        """Завершает текущий номер. False, если номер некорректный и разбор надо остановить."""
+        """Завершает текущий номер. False, если номер некорректный (например одиночная цифра)."""
         nonlocal cur
         if not cur:
             return True
@@ -117,23 +130,27 @@ def _extract_ids(words):
         if g is not None:
             if not g:  # только знаки (например "-" или "."): пропускаем
                 continue
-            if cur and len(cur) < 2:  # «2» и «6» по отдельности: продолжаем один номер
-                cur += g
+            if cur and lone and (len(cur) < 2 or (len(cur) < 3 and len(g) == 1)):
+                cur += g  # «2» и «6» (или «2 2 5») по отдельности: один номер
+                lone = lone and len(g) == 1
             else:
                 if not flush():
-                    return ids
+                    return ids, words[start:]
                 cur = list(g)
+                start = i
+                lone = len(g) == 1
             continue
         if not flush():
-            return ids
+            return ids, words[start:]
         if not ids:
-            return ids
+            return ids, words[i:]
         nxt = _groups(words[i + 1]) if i + 1 < len(words) else None
         if w in ("и", "and") and nxt:  # «2.7 и 3.2»
             continue
-        return ids
-    flush()
-    return ids
+        return ids, words[i:]
+    if not flush():
+        return ids, words[start:]
+    return ids, []
 
 
 def _first_word(s):
@@ -160,13 +177,14 @@ def fmt_seconds(s):
     return f"{s} с"
 
 
-def check(kind, duration, reason, ignored_reasons=(), ignored_phrases=()):
+def check(kind, duration, reason, ignored_reasons=(), ignored_phrases=(), allowed_tails=("by",)):
     """kind: 'ban' | 'mute'. Остальные типы пропускаются."""
     if kind not in (BAN, MUTE):
         return Result(True, [])
 
     reason_raw = (reason or "").strip()
-    reason_l = re.sub(r"[+/,;&]", " ", reason_raw.lower())
+    reason_l = re.sub(r"[+/;&]", " ", reason_raw.lower())
+    reason_l = re.sub(r"(?<=\s),|,(?=\s)", " ", reason_l)  # «2.7, 3.2» - список; «2,2,5» - один номер
 
     if reason_raw:
         first = _first_word(reason_l)
@@ -184,11 +202,16 @@ def check(kind, duration, reason, ignored_reasons=(), ignored_phrases=()):
     if not reason_raw:
         problems.append((ERR_REASON, "причина не указана"))
     else:
-        ids.extend(_extract_ids(reason_l.split()))
+        found, rest = _extract_ids(reason_l.split())
+        ids.extend(found)
         if not ids:
             problems.append((ERR_REASON, "нет номера пункта"))
-        elif any(i not in RULES for i in ids):
-            problems.append((ERR_REASON, "несуществующая причина"))
+        else:
+            if any(i not in RULES for i in ids):
+                problems.append((ERR_REASON, "несуществующая причина"))
+            # Всё лишнее после номера - ошибка, кроме разрешённых «хвостов» вроде «by ник»
+            if rest and rest[0].strip(".,:;!?()[]") not in [t.lower() for t in allowed_tails]:
+                problems.append((ERR_REASON, "лишнее в причине: «" + " ".join(rest) + "»"))
 
     seconds = None
     dur = (duration or "").strip()
