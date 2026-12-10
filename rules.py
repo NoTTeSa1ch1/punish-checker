@@ -210,9 +210,9 @@ def check(kind, duration, reason, ignored_reasons=(), ignored_phrases=(), allowe
         for ig in ignored_reasons:
             if ig and first == ig.strip().lower():
                 return Result(True, [])
-        norm = " ".join(reason_raw.lower().split())
-        for ph in ignored_phrases:  # фраза в любом месте причины, например «2.6 by Amper»
-            if ph and ph.strip().lower() in norm:
+        norm = " ".join(reason_raw.lower().replace("ё", "е").split())
+        for ph in ignored_phrases:  # фраза в любом месте причины, например «2.6 by Amper» (е и ё не различаются)
+            if ph and ph.strip().lower().replace("ё", "е") in norm:
                 return Result(True, [])
 
     problems = []  # пары (заголовок, текст), например ("Ошибка в сроке", "1 ч вместо 2 ч")
@@ -235,7 +235,9 @@ def check(kind, duration, reason, ignored_reasons=(), ignored_phrases=(), allowe
                 if tok.strip(".,:;!?()[]") in tails:
                     break
                 g = _groups(tok)
-                if g:  # токен без букв, но с цифрами
+                if g is None:  # пошло слово: дальше (хоть с числами, «x-ray 26.3») ничего не проверяем
+                    break
+                if g:  # число сразу после номера пункта («2.6 6») - лишнее
                     extra.append(tok)
             if extra:
                 problems.append((ERR_REASON, "лишнее число в причине: «" + " ".join(extra) + "»"))
@@ -318,3 +320,4 @@ rule("4.5", BAN, "20d/30d")
 combo("2.7", "3.2", BAN, "14d/15d")
 combo("2.7.1", "3.2", BAN, "14d/20d")
 combo("2.7.2", "3.2", BAN, "14d/30d")
+        
