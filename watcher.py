@@ -55,7 +55,7 @@ REPORT_CHAT = os.environ.get("REPORT_CHAT_ID", "")
 WATCH = [chat_ref(x) for x in csv("WATCH_CHATS")]
 IGNORED_REASONS = csv("IGNORED_REASONS", "test,тест")
 # Причины, содержащие эту фразу в любом месте («by Amper», «by Ampermetorka» и т.п., регистр не важен)
-IGNORED_PHRASES = [x.lower() for x in csv("IGNORED_REASON_PHRASES", "by amper")]
+IGNORED_PHRASES = [x.lower() for x in csv("IGNORED_REASON_PHRASES", "by amper,не учтен")]
 # Слова, с которых может начинаться разрешённый «хвост» после номера пункта («2.6 by lobby»). Всё остальное лишнее - ошибка.
 ALLOWED_TAILS = csv("ALLOWED_REASON_TAILS", "by")
 IGNORED_MODERATORS = [x.lower() for x in csv("IGNORED_MODERATORS", "Console,BbIJABNPOBATEJb,Ampermetorka,xan1keo,FYNYX,n3rty_,slavabeta")]
@@ -342,3 +342,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+         
