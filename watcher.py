@@ -56,6 +56,8 @@ WATCH = [chat_ref(x) for x in csv("WATCH_CHATS")]
 IGNORED_REASONS = csv("IGNORED_REASONS", "test,тест")
 # Причины, содержащие эту фразу в любом месте («by Amper», «by Ampermetorka» и т.п., регистр не важен)
 IGNORED_PHRASES = [x.lower() for x in csv("IGNORED_REASON_PHRASES", "by amper")]
+# Слова, с которых может начинаться разрешённый «хвост» после номера пункта («2.6 by lobby»). Всё остальное лишнее - ошибка.
+ALLOWED_TAILS = csv("ALLOWED_REASON_TAILS", "by")
 IGNORED_MODERATORS = [x.lower() for x in csv("IGNORED_MODERATORS", "Console,BbIJABNPOBATEJb,Ampermetorka,xan1keo,FYNYX,n3rty_,slavabeta")]
 # Сколько минут после некорректного наказания следить за разбаном/размутом
 UNDO_WINDOW = int(float(os.environ.get("UNDO_WINDOW_MIN", "60") or 60) * 60)
@@ -150,7 +152,8 @@ def render_verdict(d: dict, undo=None) -> str:
     """Сообщение о наказании. undo = {"moderator", "reason", "minutes"}, если наказание уже снято."""
     dt = datetime.fromtimestamp(d["ts"], TZ)
     errors = d.get("errors") or []
-    head = "🚨 Некорректное наказание от " if errors else "✅ Корректное наказание от "
+    noun = "мут" if d.get("kind") == "mute" else "бан"
+    head = f"🚨 Некорректный {noun} от " if errors else f"✅ Корректный {noun} от "
     lines = [head + _code(d["moderator"]),
              f"♦️ Игрок: {_code(d['player'])}",
              f"🛡️ Модератор: {_code(d['moderator'])}",
@@ -212,7 +215,7 @@ async def handle_text(text: str, ts=None):
 
     if p.moderator.lower() in IGNORED_MODERATORS:
         return
-    r = check(p.kind, p.duration, p.reason, IGNORED_REASONS, IGNORED_PHRASES)
+    r = check(p.kind, p.duration, p.reason, IGNORED_REASONS, IGNORED_PHRASES, ALLOWED_TAILS)
     if r.skipped:
         return
     if r.incorrect:
@@ -339,3 +342,122 @@ def main():
 
 if __name__ == "__main__":
     main()
+er.lower()] = d
+    elif REPORT_CORRECT:
+        await send(render_verdict({"ts": ts, "kind": p.kind, "player": p.player, "moderator": p.moderator,
+                                   "duration": p.duration, "reason": p.reason, "errors": []}))
+
+
+# ------------------------------------------------------------------ состояние и «догон»
+STATE: dict = {}
+_LOCK = None
+
+
+def load_state() -> dict:
+    try:
+        s = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        s = {}
+    PENDING.clear()
+    PENDING.update(s.get("pending", {}))
+    return s
+
+
+def save_state(state: dict):
+    state["pending"] = PENDING
+    tmp = STATE_FILE.with_name(STATE_FILE.name + ".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(STATE_FILE)
+
+
+async def _baseline(chat) -> int:
+    """С какого сообщения начинать, если этот чат раньше не проверялся."""
+    if FIRST_RUN_HOURS > 0:
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=FIRST_RUN_HOURS)
+        old = await client.get_messages(chat, limit=1, offset_date=cutoff)
+        return old[0].id if old else 0
+    last = await client.get_messages(chat, limit=1)
+    return last[0].id if last else 0
+
+
+async def catch_up(state: dict) -> int:
+    """Проверяет все сообщения, появившиеся после последнего проверенного. Возвращает их число."""
+    total = 0
+    for chat in WATCH:
+        key = str(chat)
+        if key not in state:
+            state[key] = await _baseline(chat)
+            save_state(state)
+            if not (FIRST_RUN_HOURS > 0):
+                continue
+        while True:
+            msgs = [m async for m in client.iter_messages(chat, min_id=state[key], reverse=True, limit=300)]
+            for m in msgs:
+                await handle_text(m.raw_text, m.date.timestamp())
+                state[key] = max(state[key], m.id)
+                total += 1
+            save_state(state)
+            if len(msgs) < 300:
+                break
+    return total
+
+
+async def catch_up_locked(state: dict) -> int:
+    global _LOCK
+    if _LOCK is None:
+        _LOCK = asyncio.Lock()
+    async with _LOCK:
+        try:
+            return await catch_up(state)
+        except Exception as e:  # noqa: BLE001
+            print("Ошибка проверки:", type(e).__name__, e)
+            return 0
+
+
+@client.on(events.NewMessage(chats=WATCH or None))
+async def on_message(event):
+    # Любое новое сообщение = «догнать» всё после последнего проверенного: порядок и пропуски исключены
+    await catch_up_locked(STATE)
+
+
+async def periodic():
+    while True:  # подстраховка: вдруг Telegram не доставил событие
+        await asyncio.sleep(120)
+        await catch_up_locked(STATE)
+
+
+async def list_chats():
+    async for d in client.iter_dialogs():
+        if d.is_group or d.is_channel:
+            print(f"{d.id:>16}  {d.name}")
+
+
+async def amain():
+    global STATE
+    await client.start()  # при первом входе локально спросит телефон и код
+    if "--list" in sys.argv:
+        await list_chats()
+        await client.disconnect()
+        return
+    await client.get_dialogs()  # чтобы Telegram-библиотека знала чаты по id
+    STATE = load_state()
+    n = await catch_up_locked(STATE)
+    print(f"Проверено сообщений за время простоя: {n}; некорректных: {STATS['incorrect']}")
+    print("Слежу за чатами:", WATCH, "(Ctrl+C - выход)")
+    asyncio.create_task(periodic())
+    await client.run_until_disconnected()
+
+
+def main():
+    if not API_ID or not API_HASH:
+        sys.exit("Заполните API_ID и API_HASH в .env (получить на https://my.telegram.org)")
+    if "--list" not in sys.argv and not WATCH:
+        sys.exit("Укажите WATCH_CHATS в .env. Список id: python watcher.py --list")
+    try:
+        asyncio.run(amain())
+    except KeyboardInterrupt:
+        print("Остановлено")
+
+
+if __name__ == "__main__":
+    mai
