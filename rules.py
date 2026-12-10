@@ -1,293 +1,344 @@
-"""Проверка наказаний по пунктам правил.
+"""Следит за чатом Telegram и проверяет, корректно ли выдано наказание.
 
-Логика перенесена из мода (PunishmentRules.java): в причине должен быть номер пункта (2.1, 3.9.2 ...),
-а срок обязан входить в допустимые для этого пункта значения. Проверяются только баны и муты.
+Читает чат от имени вашего аккаунта (Telethon), потому что обычный бот НЕ видит сообщения других ботов.
+Вердикт отправляет через вашего бота (BOT_TOKEN) в REPORT_CHAT_ID, а без бота - в «Избранное».
 
-Таблица правил - в самом низу файла (RULES, COMBOS). Меняйте её под свои правила.
+Запуск:  python watcher.py --list   (показать id чатов)
+         python watcher.py          (работа)
+
+Скрипт запоминает последнее проверенное сообщение каждого чата (state.json). При запуске он сначала проверяет всё,
+что появилось, пока он был закрыт, а затем продолжает следить в реальном времени.
 """
 from __future__ import annotations
 
-import re
-from dataclasses import dataclass
+import asyncio
+import html
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
-BAN, MUTE = "ban", "mute"
+from telethon import TelegramClient, events
+from telethon.sessions import StringSession
 
-
-@dataclass(frozen=True)
-class Entry:
-    ids: tuple
-    kind: str
-    raw: str
-    seconds: frozenset
-
-
-@dataclass
-class Result:
-    skipped: bool
-    problems: list
-
-    @property
-    def incorrect(self) -> bool:
-        return not self.skipped and bool(self.problems)
+from parser import parse
+from rules import check
 
 
-_DUR = re.compile(r"^(\d+)\s*([a-zа-я]+)$")
-_UNITS = {
-    "s": 1, "с": 1,
-    "m": 60, "мин": 60,
-    "h": 3600, "ч": 3600,
-    "d": 86400, "д": 86400,
-    "w": 604800, "н": 604800,
-    "mo": 2592000, "мес": 2592000,
-    "y": 31536000, "г": 31536000,
-}
-_ID = re.compile(r"^\d{1,2}(?:\.\d{1,2}){1,2}$")
-_PREFIX_WORD = re.compile(r"^(?:пункт|пп|п|p|rule|#|№)\.?$")
-_PREFIX = re.compile(r"^(?:пункт|пп|п|p|rule|#|№)\.?(?=\d)")
+def load_env():
+    p = Path(__file__).with_name(".env")
+    if p.exists():
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
 
 
-def parse_duration(s):
-    """'3d' / '12h' / '3 д' / '30 мин' -> секунды; None, если срок не распознан или это perm."""
-    if not s:
-        return None
-    m = _DUR.match(s.strip().lower())
-    if not m:
-        return None
-    unit = _UNITS.get(m.group(2))
-    return None if unit is None else int(m.group(1)) * unit
+def csv(name, default=""):
+    return [x.strip() for x in os.environ.get(name, default).split(",") if x.strip()]
 
 
-def _parse_all(raw):
-    out = set()
-    for part in raw.split("/"):
-        sec = parse_duration(part)
-        if sec is None:
-            raise ValueError(f"Неверный срок в таблице правил: {part}")
-        out.add(sec)
-    return frozenset(out)
+def chat_ref(s):
+    return int(s) if s.lstrip("-").isdigit() else s
 
 
-RULES: dict = {}
-COMBOS: list = []
+load_env()
+API_ID = int(os.environ.get("API_ID", "0") or 0)
+API_HASH = os.environ.get("API_HASH", "")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
+REPORT_CHAT = os.environ.get("REPORT_CHAT_ID", "")
+WATCH = [chat_ref(x) for x in csv("WATCH_CHATS")]
+IGNORED_REASONS = csv("IGNORED_REASONS", "test,тест")
+# Причины, содержащие эту фразу в любом месте («by Amper», «by Ampermetorka» и т.п., регистр не важен)
+IGNORED_PHRASES = [x.lower() for x in csv("IGNORED_REASON_PHRASES", "by amper")]
+# Слова, с которых может начинаться разрешённый «хвост» после номера пункта («2.6 by lobby»). Всё остальное лишнее - ошибка.
+ALLOWED_TAILS = csv("ALLOWED_REASON_TAILS", "by")
+IGNORED_MODERATORS = [x.lower() for x in csv("IGNORED_MODERATORS", "Console,BbIJABNPOBATEJb,Ampermetorka,xan1keo,FYNYX,n3rty_,slavabeta")]
+# Сколько минут после некорректного наказания следить за разбаном/размутом
+UNDO_WINDOW = int(float(os.environ.get("UNDO_WINDOW_MIN", "60") or 60) * 60)
+# ник (в нижнем регистре) -> данные некорректного наказания, ждущего снятия
+PENDING: dict = {}
+# счётчики для лога (без ников, лог в публичном репозитории виден всем)
+STATS = {"incorrect": 0, "undo": 0, "matched": 0}
+# Часовой пояс для даты и времени в сообщениях (например Europe/Moscow, Europe/Kyiv, Asia/Almaty)
+try:
+    from zoneinfo import ZoneInfo
+    TZ = ZoneInfo(os.environ.get("TIMEZONE") or "Europe/Moscow")
+except Exception:  # noqa: BLE001  (на Windows нужен пакет tzdata; запасной вариант - UTC+3)
+    TZ = timezone(timedelta(hours=3))
+# Файл с запомненной позицией: id последнего проверенного сообщения каждого чата и ожидающие снятия
+STATE_FILE = Path(os.environ.get("STATE_FILE") or Path(__file__).with_name("state.json"))
+# При самом первом запуске: 0 = проверять только новое, N = сначала проверить сообщения за последние N часов
+FIRST_RUN_HOURS = float(os.environ.get("FIRST_RUN_HOURS", "0") or 0)
+SEND_DELAY = float(os.environ.get("SEND_DELAY", "1.5") or 0)  # пауза между вердиктами (лимиты Telegram)
+REPORT_CORRECT = os.environ.get("REPORT_CORRECT", "false").lower() in ("1", "true", "yes")
+
+# В GitHub Actions сессия приходит строкой (TG_SESSION), локально - файлом session.session
+TG_SESSION = os.environ.get("TG_SESSION", "")
+client = TelegramClient(StringSession(TG_SESSION) if TG_SESSION else str(Path(__file__).with_name("session")),
+                        API_ID, API_HASH)
 
 
-def rule(pid, kind, raw):
-    RULES[pid] = Entry((pid,), kind, raw, _parse_all(raw))
-
-
-def combo(a, b, kind, raw):
-    COMBOS.append(Entry((a, b), kind, raw, _parse_all(raw)))
-
-
-_LETTER = re.compile(r"[^\W\d_]")
-
-
-def _groups(token):
-    """Группы цифр в токене без букв: '2,6' -> ['2','6'], '(2..6)' -> ['2','6'], '-' -> [].
-    Для токена с буквами возвращает None."""
-    t = _PREFIX.sub("", token, count=1)
-    if _LETTER.search(t):
-        return None
-    return re.findall(r"\d+", t)
-
-
-def _extract_ids(words):
-    """Номера пунктов в начале причины и «хвост» - всё, что после них.
-    Любые знаки и пробелы между цифрами считаются точкой: 2.6, 2,6, 2..6, 2:6, 2 6, 2,2,5, 2..2..5, (2.6), п.2,6.
-    Возвращает (ids, rest): rest - слова, которые не удалось разобрать как номер."""
-    # «2.7,3.2» (4 группы без пробелов) - это два номера через запятую
-    exp = []
-    for w in words:
-        g = _groups(w)
-        if g is not None and len(g) > 3 and re.search(r"[,;]", w):
-            exp.extend(p for p in re.split(r"[,;]+", w) if p)
-        else:
-            exp.append(w)
-    words = exp
-
-    ids = []
-    cur = []        # цифровые группы номера, который сейчас собираем
-    start = 0       # индекс слова, с которого начался текущий номер
-    lone = False    # номер собран только из одиночных чисел через пробел («2 2 5»)
-
-    def flush():
-        """Завершает текущий номер. False, если номер некорректный (например одиночная цифра)."""
-        nonlocal cur
-        if not cur:
-            return True
-        ok = 2 <= len(cur) <= 3 and all(len(g) <= 2 for g in cur)
-        if ok:
-            pid = ".".join(str(int(g)) for g in cur)
-            if pid not in ids:
-                ids.append(pid)
-        cur = []
-        return ok
-
-    for i, w in enumerate(words):
-        if not ids and not cur and _PREFIX_WORD.match(w):
-            continue
-        g = _groups(w)
-        if g is not None:
-            if not g:  # только знаки (например "-" или "."): пропускаем
+def _bot_api(method: str, payload: dict) -> dict:
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    req = urllib.request.Request(url, json.dumps(payload).encode(), {"Content-Type": "application/json"})
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "ignore")
+            if e.code == 429 and attempt < 3:  # слишком часто - ждём, сколько просит Telegram
+                try:
+                    wait = int(json.loads(body).get("parameters", {}).get("retry_after", 5))
+                except Exception:  # noqa: BLE001
+                    wait = 5
+                time.sleep(min(wait + 1, 60))
                 continue
-            if cur and lone and (len(cur) < 2 or (len(cur) < 3 and len(g) == 1)):
-                cur += g  # «2» и «6» (или «2 2 5») по отдельности: один номер
-                lone = lone and len(g) == 1
-            else:
-                if not flush():
-                    return ids, words[start:]
-                cur = list(g)
-                start = i
-                lone = len(g) == 1
-            continue
-        if not flush():
-            return ids, words[start:]
-        if not ids:
-            return ids, words[i:]
-        nxt = _groups(words[i + 1]) if i + 1 < len(words) else None
-        if w in ("и", "and") and nxt:  # «2.7 и 3.2»
-            continue
-        return ids, words[i:]
-    if not flush():
-        return ids, words[start:]
-    return ids, []
+            raise RuntimeError(f"Bot API {e.code}: {body[:200]}") from None
+    raise RuntimeError("Bot API: слишком много повторов")
 
 
-def _first_word(s):
-    parts = s.strip().split()
-    return re.sub(r"^[(\[]+|[.:;!?)\]]+$", "", parts[0]) if parts else ""
+def _via_bot() -> bool:
+    return bool(BOT_TOKEN and REPORT_CHAT)
 
 
-ERR_REASON = "Ошибка в причине"
-ERR_DURATION = "Ошибка в сроке"
-ERR_TYPE = "Ошибка в типе наказания"
-
-
-def _type_name(kind, case="nom"):
-    if case == "gen":
-        return "бана" if kind == BAN else "мута"
-    return "бан" if kind == BAN else "мут"
-
-
-def fmt_seconds(s):
-    """Секунды -> '3 д', '2 ч', '30 мин'."""
-    for size, name in ((86400, "д"), (3600, "ч"), (60, "мин")):
-        if s % size == 0:
-            return f"{s // size} {name}"
-    return f"{s} с"
-
-
-def check(kind, duration, reason, ignored_reasons=(), ignored_phrases=(), allowed_tails=("by",)):
-    """kind: 'ban' | 'mute'. Остальные типы пропускаются."""
-    if kind not in (BAN, MUTE):
-        return Result(True, [])
-
-    reason_raw = (reason or "").strip()
-    reason_l = re.sub(r"[+/;&]", " ", reason_raw.lower())
-    reason_l = re.sub(r"(?<=\s),|,(?=\s)", " ", reason_l)  # «2.7, 3.2» - список; «2,2,5» - один номер
-
-    if reason_raw:
-        first = _first_word(reason_l)
-        for ig in ignored_reasons:
-            if ig and first == ig.strip().lower():
-                return Result(True, [])
-        norm = " ".join(reason_raw.lower().split())
-        for ph in ignored_phrases:  # фраза в любом месте причины, например «2.6 by Amper»
-            if ph and ph.strip().lower() in norm:
-                return Result(True, [])
-
-    problems = []  # пары (заголовок, текст), например ("Ошибка в сроке", "1 ч вместо 2 ч")
-    ids = []  # порядок важен, дубликаты не нужны
-
-    if not reason_raw:
-        problems.append((ERR_REASON, "причина не указана"))
-    else:
-        found, rest = _extract_ids(reason_l.split())
-        ids.extend(found)
-        if not ids:
-            problems.append((ERR_REASON, "нет номера пункта"))
+async def send(text: str, reply_to=None):
+    """Отправляет сообщение. Возвращает ссылку {"via": "bot"|"me", "id": N} для последующей правки."""
+    ref = None
+    try:
+        if _via_bot():
+            payload = {"chat_id": chat_ref(REPORT_CHAT), "text": text, "parse_mode": "HTML",
+                       "disable_web_page_preview": True}
+            if reply_to and reply_to.get("via") == "bot":
+                payload["reply_to_message_id"] = reply_to["id"]
+                payload["allow_sending_without_reply"] = True
+            res = await asyncio.to_thread(_bot_api, "sendMessage", payload)
+            ref = {"via": "bot", "id": res["result"]["message_id"]}
         else:
-            if any(i not in RULES for i in ids):
-                problems.append((ERR_REASON, "несуществующая причина"))
-            # Всё лишнее после номера - ошибка, кроме разрешённых «хвостов» вроде «by ник»
-            if rest and rest[0].strip(".,:;!?()[]") not in [t.lower() for t in allowed_tails]:
-                problems.append((ERR_REASON, "лишнее в причине: «" + " ".join(rest) + "»"))
+            rt = reply_to["id"] if reply_to and reply_to.get("via") == "me" else None
+            m = await client.send_message("me", text, parse_mode="html", reply_to=rt)
+            ref = {"via": "me", "id": m.id}
+    except Exception as e:  # noqa: BLE001
+        print("Не удалось отправить вердикт:", e)
+    if SEND_DELAY:
+        await asyncio.sleep(SEND_DELAY)
+    return ref
 
-    seconds = None
-    dur = (duration or "").strip()
-    if not dur:
-        problems.append((ERR_DURATION, "не указан (перманентное наказание)"))
-    else:
-        seconds = parse_duration(dur)
-        if seconds is None:
-            problems.append((ERR_DURATION, f"«{dur}» не распознан или перманентный"))
 
-    if ids and all(i in RULES for i in ids) and seconds is not None:
-        e = None
-        if len(ids) == 1:
-            e = RULES[ids[0]]
+async def edit(ref, text: str):
+    """Правит ранее отправленное сообщение (если оно ушло тем же способом, каким мы шлём сейчас)."""
+    try:
+        if ref["via"] == "bot" and _via_bot():
+            await asyncio.to_thread(_bot_api, "editMessageText", {
+                "chat_id": chat_ref(REPORT_CHAT), "message_id": ref["id"], "text": text,
+                "parse_mode": "HTML", "disable_web_page_preview": True})
+        elif ref["via"] == "me" and not _via_bot():
+            await client.edit_message("me", ref["id"], text, parse_mode="html")
+    except Exception as e:  # noqa: BLE001
+        print("Не удалось обновить сообщение:", e)
+
+
+def _code(x) -> str:
+    return f"<code>{html.escape(str(x))}</code>"  # моноширинный текст: нажатие копирует ник
+
+
+def render_verdict(d: dict, undo=None) -> str:
+    """Сообщение о наказании. undo = {"moderator", "reason", "minutes"}, если наказание уже снято."""
+    dt = datetime.fromtimestamp(d["ts"], TZ)
+    errors = d.get("errors") or []
+    noun = "мут" if d.get("kind") == "mute" else "бан"
+    head = f"🚨 Некорректный {noun} от " if errors else f"✅ Корректный {noun} от "
+    lines = [head + _code(d["moderator"]),
+             f"♦️ Игрок: {_code(d['player'])}",
+             f"🛡️ Модератор: {_code(d['moderator'])}",
+             f"📄 Причина: {html.escape(d.get('reason') or 'не указана')}",
+             f"⏳ Срок: {html.escape(d.get('duration') or 'не указан')}",
+             f"⏰ Дата: {dt:%d.%m.%Y}",
+             f"✍️ Время: {dt:%H:%M}"]
+    for label, text in errors:
+        lines.append(f"🛑 {html.escape(label)}: {html.escape(text)}")
+    if errors:
+        word = "Размут" if d.get("kind") == "mute" else "Разбан"
+        if undo:
+            who = f", снял {_code(undo['moderator'])}" if undo.get("moderator") else ""
+            why = f", причина «{html.escape(undo['reason'])}»" if undo.get("reason") else ""
+            lines.append(f"✅ {word} в течении часа: да, через {undo['minutes']} мин{who}{why}")
         else:
-            combos = [c for c in COMBOS if len(ids) == len(c.ids) and set(ids) == set(c.ids)]
-            if combos:
-                e = combos[0]
-            else:
-                problems.append((ERR_REASON, "недопустимое сочетание пунктов: " + " + ".join(ids)
-                                 + " (плюс только с 2.7, 2.7.1, 2.7.2)"))
-        if e is not None:
-            if e.kind != kind:
-                problems.append((ERR_TYPE, f"{_type_name(kind)} вместо {_type_name(e.kind, 'gen')}"))
-            if seconds not in e.seconds:
-                allowed = " или ".join(fmt_seconds(s) for s in sorted(e.seconds))
-                problems.append((ERR_DURATION, f"{fmt_seconds(seconds)} вместо {allowed}"))
-
-    return Result(False, problems)
+            lines.append(f"❌ {word} в течении часа: отсутствует")
+    return "\n".join(lines)
 
 
-# ---------------------------------------------------------------- ТАБЛИЦА ПРАВИЛ
-# rule(пункт, тип, допустимые сроки через "/")    тип: MUTE или BAN
-rule("2.1", MUTE, "15d/3h")
-rule("2.2", MUTE, "4h")
-rule("2.2.1", BAN, "12h/3d")
-rule("2.2.2", MUTE, "3d")
-rule("2.2.3", MUTE, "1d")
-rule("2.2.4", BAN, "15d")
-rule("2.2.5", MUTE, "2h")
-rule("2.3", BAN, "3h")
-rule("2.4", BAN, "3d")
-rule("2.5", MUTE, "12h")
-rule("2.6", MUTE, "1h")
-rule("2.7", BAN, "3d/15d")
-rule("2.7.1", BAN, "5d/20d")
-rule("2.7.2", BAN, "30d")
-rule("2.8", MUTE, "12h")
-rule("2.9", MUTE, "3h")
-rule("3.1", BAN, "30d")
-rule("3.2", BAN, "14d")
-rule("3.2.1", BAN, "7d")
-rule("3.3", BAN, "14d")
-rule("3.4", BAN, "3d")
-rule("3.5", BAN, "15d")
-rule("3.6", BAN, "10h")
-rule("3.7", BAN, "5h")
-rule("3.8", BAN, "3h/4h/5h")
-rule("3.9", BAN, "3h")
-rule("3.9.1", BAN, "3h")
-rule("3.9.2", BAN, "12h/3d")
-rule("3.9.3", BAN, "5h")
-rule("3.10", BAN, "7d")
-rule("3.11", BAN, "5d")
-rule("3.12", BAN, "3d")
-rule("3.13", BAN, "5d")
-rule("3.14", BAN, "7d")
-rule("3.15", BAN, "7d")
-rule("3.16", BAN, "5h")
-rule("4.1", BAN, "30d/5d")
-rule("4.2", BAN, "30d")
-rule("4.3", BAN, "30d")
-rule("4.4", BAN, "30d")
-rule("4.4.1", BAN, "1d")
-rule("4.5", BAN, "20d/30d")
-# комбинации через "+": combo(пункт1, пункт2, тип, сроки)
-combo("2.7", "3.2", BAN, "14d/15d")
-combo("2.7.1", "3.2", BAN, "14d/20d")
-combo("2.7.2", "3.2", BAN, "14d/30d")
+def undo_text(p, pend, ts):
+    minutes = max(0, round((ts - pend["ts"]) / 60))
+    was = html.escape(pend["title"])
+    if pend["duration"]:
+        was += ", срок " + html.escape(pend["duration"])
+    if pend["reason"]:
+        was += ", причина «" + html.escape(pend["reason"]) + "»"
+    who = f", снял: <code>{html.escape(p.moderator)}</code>" if p.moderator else ""
+    why = f"\nПричина снятия: {html.escape(p.reason)}" if p.reason else ""
+    return "\n".join([
+        "🔄 <b>Некорректное наказание снято</b>",
+        f"Игрок: <code>{html.escape(p.player)}</code>",
+        f"Было: {was} (выдал <code>{html.escape(pend['moderator'])}</code>)",
+        f"{html.escape(p.title)} через {minutes} мин{who}.{why}",
+        "Смотреть не нужно.",
+    ])
+
+
+async def handle_text(text: str, ts=None):
+    ts = ts or time.time()
+    p = parse(text or "")
+    if p is None:
+        return
+    for k in [k for k, v in PENDING.items() if ts - v["ts"] > UNDO_WINDOW]:
+        del PENDING[k]  # окно истекло
+
+    if p.kind == "undo":  # разбан/размут: исключения модераторов тут не действуют
+        STATS["undo"] += 1
+        pend = PENDING.get(p.player.lower())
+        if pend and p.undo_of in ("", pend["kind"]):
+            del PENDING[p.player.lower()]
+            STATS["matched"] += 1
+            undo = {"moderator": p.moderator, "reason": p.reason,
+                    "minutes": max(0, round((ts - pend["ts"]) / 60))}
+            if pend.get("msg") and pend.get("errors"):  # обновляем исходное сообщение: «Размут: да»
+                await edit(pend["msg"], render_verdict(pend, undo))
+            await send(undo_text(p, pend, ts), reply_to=pend.get("msg"))
+        return
+
+    if p.moderator.lower() in IGNORED_MODERATORS:
+        return
+    r = check(p.kind, p.duration, p.reason, IGNORED_REASONS, IGNORED_PHRASES, ALLOWED_TAILS)
+    if r.skipped:
+        return
+    if r.incorrect:
+        STATS["incorrect"] += 1
+        d = {"ts": ts, "kind": p.kind, "title": p.title, "player": p.player, "moderator": p.moderator,
+             "duration": p.duration, "reason": p.reason, "errors": [list(e) for e in r.problems]}
+        d["msg"] = await send(render_verdict(d))
+        PENDING[p.player.lower()] = d
+    elif REPORT_CORRECT:
+        await send(render_verdict({"ts": ts, "kind": p.kind, "player": p.player, "moderator": p.moderator,
+                                   "duration": p.duration, "reason": p.reason, "errors": []}))
+
+
+# ------------------------------------------------------------------ состояние и «догон»
+STATE: dict = {}
+_LOCK = None
+
+
+def load_state() -> dict:
+    try:
+        s = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        s = {}
+    PENDING.clear()
+    PENDING.update(s.get("pending", {}))
+    return s
+
+
+def save_state(state: dict):
+    state["pending"] = PENDING
+    tmp = STATE_FILE.with_name(STATE_FILE.name + ".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(STATE_FILE)
+
+
+async def _baseline(chat) -> int:
+    """С какого сообщения начинать, если этот чат раньше не проверялся."""
+    if FIRST_RUN_HOURS > 0:
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=FIRST_RUN_HOURS)
+        old = await client.get_messages(chat, limit=1, offset_date=cutoff)
+        return old[0].id if old else 0
+    last = await client.get_messages(chat, limit=1)
+    return last[0].id if last else 0
+
+
+async def catch_up(state: dict) -> int:
+    """Проверяет все сообщения, появившиеся после последнего проверенного. Возвращает их число."""
+    total = 0
+    for chat in WATCH:
+        key = str(chat)
+        if key not in state:
+            state[key] = await _baseline(chat)
+            save_state(state)
+            if not (FIRST_RUN_HOURS > 0):
+                continue
+        while True:
+            msgs = [m async for m in client.iter_messages(chat, min_id=state[key], reverse=True, limit=300)]
+            for m in msgs:
+                await handle_text(m.raw_text, m.date.timestamp())
+                state[key] = max(state[key], m.id)
+                total += 1
+            save_state(state)
+            if len(msgs) < 300:
+                break
+    return total
+
+
+async def catch_up_locked(state: dict) -> int:
+    global _LOCK
+    if _LOCK is None:
+        _LOCK = asyncio.Lock()
+    async with _LOCK:
+        try:
+            return await catch_up(state)
+        except Exception as e:  # noqa: BLE001
+            print("Ошибка проверки:", type(e).__name__, e)
+            return 0
+
+
+@client.on(events.NewMessage(chats=WATCH or None))
+async def on_message(event):
+    # Любое новое сообщение = «догнать» всё после последнего проверенного: порядок и пропуски исключены
+    await catch_up_locked(STATE)
+
+
+async def periodic():
+    while True:  # подстраховка: вдруг Telegram не доставил событие
+        await asyncio.sleep(120)
+        await catch_up_locked(STATE)
+
+
+async def list_chats():
+    async for d in client.iter_dialogs():
+        if d.is_group or d.is_channel:
+            print(f"{d.id:>16}  {d.name}")
+
+
+async def amain():
+    global STATE
+    await client.start()  # при первом входе локально спросит телефон и код
+    if "--list" in sys.argv:
+        await list_chats()
+        await client.disconnect()
+        return
+    await client.get_dialogs()  # чтобы Telegram-библиотека знала чаты по id
+    STATE = load_state()
+    n = await catch_up_locked(STATE)
+    print(f"Проверено сообщений за время простоя: {n}; некорректных: {STATS['incorrect']}")
+    print("Слежу за чатами:", WATCH, "(Ctrl+C - выход)")
+    asyncio.create_task(periodic())
+    await client.run_until_disconnected()
+
+
+def main():
+    if not API_ID or not API_HASH:
+        sys.exit("Заполните API_ID и API_HASH в .env (получить на https://my.telegram.org)")
+    if "--list" not in sys.argv and not WATCH:
+        sys.exit("Укажите WATCH_CHATS в .env. Список id: python watcher.py --list")
+    try:
+        asyncio.run(amain())
+    except KeyboardInterrupt:
+        print("Остановлено")
+
+
+if __name__ == "__main__":
+    main()
